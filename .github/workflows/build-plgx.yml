@@ -1,0 +1,62 @@
+name: Build PLGX
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  KEEPASS_VERSION: '2.62'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download KeePass (portable)
+        shell: pwsh
+        run: |
+          $url = "https://sourceforge.net/projects/keepass/files/KeePass%202.x/$env:KEEPASS_VERSION/KeePass-$env:KEEPASS_VERSION.zip/download"
+          curl.exe -fsSL --retry 3 -o KeePass.zip $url
+          Expand-Archive KeePass.zip -DestinationPath "$env:RUNNER_TEMP\KeePass"
+
+      - name: Build KeeTheme.plgx
+        shell: pwsh
+        working-directory: build
+        run: |
+          xcopy "..\KeeTheme\*" "PlgX\" /s /e /q /exclude:plgxexclude.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Start-Process "$env:RUNNER_TEMP\KeePass\KeePass.exe" `
+            -ArgumentList "/plgx-create `"$PWD\PlgX`" --plgx-prereq-net:3.5" -Wait -PassThru
+          if (-not (Test-Path PlgX.plgx)) { throw "KeePass did not create PlgX.plgx (exit code $($p.ExitCode))" }
+          Move-Item PlgX.plgx KeeTheme.plgx -Force
+          Get-Item KeeTheme.plgx | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeeTheme.plgx
+          path: build/KeeTheme.plgx
+
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -ne 0) { gh release create $tag --title $tag --generate-notes }
+          } else {
+            # Rolling pre-release that always holds the plgx built from the latest master
+            $tag = 'latest-build'
+            gh release delete $tag --yes --cleanup-tag *> $null
+            gh release create $tag --target $env:GITHUB_SHA --prerelease --title 'Latest build' `
+              --notes "Built from $env:GITHUB_SHA"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release upload $tag build/KeeTheme.plgx --clobber
